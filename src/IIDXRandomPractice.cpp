@@ -2,6 +2,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <MinHook.h>
+#include <d3d9.h>
+#include <mutex>
 
 #include <array>
 #include <cstdint>
@@ -27,21 +29,25 @@ constexpr DWORD kSelectEnter = 0x8c2e20;
 constexpr DWORD kSelectLeave = 0x8c3210;
 constexpr wchar_t kIni[] = L"\\IIDXRandomPractice.ini";
 constexpr wchar_t kLast[] = L"\\IIDXRandomPractice.last";
-constexpr wchar_t kWindowClass[] = L"IIDXRandomPracticeResult";
+
 
 HMODULE module;
 std::uint8_t* game;
 Method setupOriginal, leaveOriginal, selectLeaveOriginal;
 EnterMethod enterOriginal, selectEnterOriginal;
 std::wstring directory;
-HWND panel, subWindow;
+HWND subWindow;
+std::recursive_mutex uiMutex;
+RECT panelBounds{};
+WNDPROC subOriginal;
+bool textureDirty = true;
 void* currentResult;
 void* currentSelect;
 bool captured;
 bool resultCaptured;
 Board currentBoard, resultBoard, queuedBoard;
 bool queued;
-bool touchRegistered;
+
 std::wstring draftBoard;
 constexpr int kKeyWidth = 42;
 constexpr int kEditorWidth = kKeyWidth * 10;
@@ -136,20 +142,6 @@ bool configuredBoard(Board& board) {
     return false;
 }
 
-BOOL CALLBACK findSubWindow(HWND hwnd, LPARAM) {
-    DWORD pid{};
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
-    wchar_t title[128]{};
-    GetWindowTextW(hwnd, title, 128);
-    const std::wstring name(title);
-    if (name.find(L"beatmania IIDX") == 0 && name.ends_with(L" sub")) {
-        subWindow = hwnd;
-        return FALSE;
-    }
-    return TRUE;
-}
-
 void editBoard(int key) {
     if (key >= 0 && key < 7) {
         const wchar_t digit = static_cast<wchar_t>(L'1' + key);
@@ -169,18 +161,17 @@ void editBoard(int key) {
 }
 
 void clickPanel(HWND hwnd, POINT point) {
-    RECT bounds{};
-    if (hwnd && (!GetClientRect(hwnd, &bounds) || !PtInRect(&bounds, point))) return;
+    (void)hwnd;
     if (currentSelect && point.y >= kEditorHeader && point.y < kEditorHeight &&
         point.x >= 0 && point.x < kEditorWidth) {
         editBoard(point.x / kKeyWidth);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        textureDirty = true;
     } else if (currentResult && resultCaptured) {
         if (saveBoard(resultBoard)) {
             queuedBoard = resultBoard;
             queued = true;
             resultCaptured = false;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            textureDirty = true;
             log("Saved result board and armed it for the next eligible song.");
         } else {
             log("Could not save result board.");
@@ -209,82 +200,231 @@ void drawEditor(HDC dc) {
     DeleteObject(disabled);
 }
 
-LRESULT CALLBACK paintPanel(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if (message == WM_LBUTTONUP) {
-        constexpr ULONG_PTR signatureMask = 0xffffff80;
-        constexpr ULONG_PTR touchMouseSignature = 0xff515780;
-        if (touchRegistered && (static_cast<ULONG_PTR>(GetMessageExtraInfo()) & signatureMask) == touchMouseSignature) {
+
+bool panelPoint(POINT point, POINT& local) {
+    if ((!currentSelect && !currentResult) || !PtInRect(&panelBounds, point)) return false;
+    const int width = currentSelect ? kEditorWidth : 240;
+    const int height = currentSelect ? kEditorHeight : 48;
+    local = {(point.x-panelBounds.left)*width/(panelBounds.right-panelBounds.left),
+             (point.y-panelBounds.top)*height/(panelBounds.bottom-panelBounds.top)};
+    return true;
+}
+
+LRESULT CALLBACK subInput(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    std::lock_guard lock(uiMutex);
+    POINT point{}, local{};
+    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) {
+        point = {static_cast<short>(LOWORD(lp)),static_cast<short>(HIWORD(lp))};
+        if (panelPoint(point,local)) {
+            if (message == WM_LBUTTONUP) clickPanel(nullptr,local);
             return 0;
         }
-        clickPanel(hwnd, {static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))});
-        return 0;
     }
     if (message == WM_TOUCH) {
-        std::array<TOUCHINPUT, 16> inputs{};
-        const UINT count = LOWORD(wparam);
-        const auto handle = reinterpret_cast<HTOUCHINPUT>(lparam);
-        if (count <= inputs.size() && GetTouchInputInfo(handle, count, inputs.data(), sizeof(TOUCHINPUT))) {
-            for (UINT i = 0; i < count; ++i) {
-                if (!(inputs[i].dwFlags & TOUCHEVENTF_UP)) continue;
-                POINT point{TOUCH_COORD_TO_PIXEL(inputs[i].x), TOUCH_COORD_TO_PIXEL(inputs[i].y)};
-                if (ScreenToClient(hwnd, &point)) clickPanel(hwnd, point);
+        const UINT count=LOWORD(wp);
+        TOUCHINPUT touches[32]{};
+        const auto handle=reinterpret_cast<HTOUCHINPUT>(lp);
+        if(count<=32 && GetTouchInputInfo(handle,count,touches,sizeof(TOUCHINPUT))) {
+            bool consumed=false;
+            for(UINT i=0;i<count;++i) {
+                point={TOUCH_COORD_TO_PIXEL(touches[i].x),TOUCH_COORD_TO_PIXEL(touches[i].y)};
+                ScreenToClient(hwnd,&point);
+                if(panelPoint(point,local)) {
+                    consumed=true;
+                    if(touches[i].dwFlags&TOUCHEVENTF_UP) clickPanel(nullptr,local);
+                }
             }
+            if(consumed) { CloseTouchInputHandle(handle); return 0; }
         }
-        CloseTouchInputHandle(handle);
-        return 0;
     }
-    if (message == WM_PAINT) {
-        PAINTSTRUCT paint{};
-        const auto dc = BeginPaint(hwnd, &paint);
-        RECT bounds{};
-        GetClientRect(hwnd, &bounds);
-        const auto brush = CreateSolidBrush(RGB(29, 35, 50));
-        FillRect(dc, &bounds, brush);
-        DeleteObject(brush);
-        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(238, 243, 255));
-        if (currentSelect) {
-            drawEditor(dc);
-        } else {
-            wchar_t code[8]{};
-            formatBoard(resultBoard, code);
-            const std::wstring text = std::wstring(resultCaptured ? L"\u4fdd\u5b58\u540c\u4e00\u677f\u5b50\uff0c\u4e0b\u5c40\u590d\u7528  " : L"\u5df2\u4fdd\u5b58\uff0c\u4e0b\u5c40\u590d\u7528  ") + code;
-            DrawTextW(dc, text.c_str(), -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        EndPaint(hwnd, &paint);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, message, wparam, lparam);
+    return CallWindowProcW(subOriginal,hwnd,message,wp,lp);
 }
 
 void hidePanel() {
-    currentResult = nullptr;
-    currentSelect = nullptr;
-    resultCaptured = false;
-    touchRegistered = false;
-    if (panel) {
-        DestroyWindow(panel);
-        panel = nullptr;
-    }
+    currentResult=nullptr;
+    currentSelect=nullptr;
+    resultCaptured=false;
+    panelBounds={};
+    textureDirty=true;
 }
 
-void showPanel(int width, int height) {
-    subWindow = nullptr;
-    EnumWindows(findSubWindow, 0);
-    RECT bounds{};
-    if (!subWindow || !GetWindowRect(subWindow, &bounds)) {
-        log("The IIDX sub-screen window was not found.");
-        return;
+void showPanel(int, int) { textureDirty=true; }
+
+using PresentFn=HRESULT (WINAPI*)(IDirect3DDevice9*,const RECT*,const RECT*,HWND,const RGNDATA*);
+using PresentExFn=HRESULT (WINAPI*)(IDirect3DDevice9Ex*,const RECT*,const RECT*,HWND,const RGNDATA*,DWORD);
+using ResetFn=HRESULT (WINAPI*)(IDirect3DDevice9*,D3DPRESENT_PARAMETERS*);
+using ResetExFn=HRESULT (WINAPI*)(IDirect3DDevice9Ex*,D3DPRESENT_PARAMETERS*,D3DDISPLAYMODEEX*);
+using SwapPresentFn=HRESULT (WINAPI*)(IDirect3DSwapChain9*,const RECT*,const RECT*,HWND,const RGNDATA*,DWORD);
+ResetFn originalReset; ResetExFn originalResetEx;
+PresentFn originalPresent;
+PresentExFn originalPresentEx;
+SwapPresentFn originalSwapPresent;
+IDirect3DTexture9* uiTexture;
+IDirect3DDevice9* textureDevice;
+int textureWidth{}, textureHeight{};
+
+void drawSub(IDirect3DDevice9* device, IDirect3DSwapChain9* swap) {
+    D3DPRESENT_PARAMETERS params{};
+    if(FAILED(swap->GetPresentParameters(&params))) return;
+    wchar_t title[128]{};
+    GetWindowTextW(params.hDeviceWindow,title,128);
+    const std::wstring name(title);
+    if(!name.starts_with(L"beatmania IIDX") || !name.ends_with(L" sub")) return;
+    std::lock_guard lock(uiMutex);
+    if(subWindow!=params.hDeviceWindow) {
+        subWindow=params.hDeviceWindow;
+        SetLastError(0);
+        const auto previous=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(subWindow,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(subInput)));
+        if(!previous) { log("Could not attach sub-screen input.");subWindow=nullptr;return; }
+        subOriginal=previous;
+        log("Attached native sub-screen renderer and input.");
     }
-    panel = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                            kWindowClass, L"", WS_POPUP, bounds.right - width - 18,
-                            bounds.bottom - height - 26, width, height, subWindow, nullptr, module, nullptr);
-    if (panel) {
-        touchRegistered = RegisterTouchWindow(panel, 0) != FALSE;
-        ShowWindow(panel, SW_SHOWNOACTIVATE);
+    if(!currentSelect && !currentResult) return;
+    IDirect3DSurface9* back{};
+    if(FAILED(swap->GetBackBuffer(0,D3DBACKBUFFER_TYPE_MONO,&back))) return;
+    D3DSURFACE_DESC desc{};
+    back->GetDesc(&desc);
+    const int width=currentSelect?kEditorWidth:240, height=currentSelect?kEditorHeight:48;
+    if(uiTexture && (textureDevice!=device || textureWidth!=width || textureHeight!=height)) {
+        uiTexture->Release(); uiTexture=nullptr;
     }
+    if(!uiTexture) {
+        if(FAILED(device->CreateTexture(width,height,1,D3DUSAGE_DYNAMIC,D3DFMT_X8R8G8B8,D3DPOOL_DEFAULT,&uiTexture,nullptr))) {back->Release();return;}
+        textureDevice=device;textureWidth=width;textureHeight=height;textureDirty=true;
+    }
+    if(textureDirty) {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=width;info.bmiHeader.biHeight=-height;
+        info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+        void* pixels{};
+        HDC dc=CreateCompatibleDC(nullptr);
+        HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+        if(bitmap && pixels) {
+            auto old=SelectObject(dc,bitmap);
+            RECT r{0,0,width,height};
+            auto brush=CreateSolidBrush(RGB(29,35,50));
+            FillRect(dc,&r,brush);DeleteObject(brush);
+            SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));
+            SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(238,243,255));
+            if(currentSelect) drawEditor(dc);
+            else {
+                wchar_t code[8]{};formatBoard(resultBoard,code);
+                const auto label=std::wstring(resultCaptured?L"保存同一板子，下局复用  ":L"已保存，下局复用  ")+code;
+                DrawTextW(dc,label.c_str(),-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+            }
+            GdiFlush();
+            D3DLOCKED_RECT upload{};
+            if(SUCCEEDED(uiTexture->LockRect(0,&upload,nullptr,D3DLOCK_DISCARD))) {
+                for(int y=0;y<height;++y) std::memcpy(static_cast<char*>(upload.pBits)+y*upload.Pitch,static_cast<char*>(pixels)+y*width*4,width*4);
+                uiTexture->UnlockRect(0);textureDirty=false;
+            }
+            SelectObject(dc,old);DeleteObject(bitmap);
+        }
+        DeleteDC(dc);
+    }
+    const float scale=static_cast<float>(desc.Width)/1280.0f;
+    const float w=width*scale,h=height*scale,x=desc.Width-w-18*scale,y=desc.Height-h-26*scale;
+    RECT client{};GetClientRect(subWindow,&client);
+    panelBounds={static_cast<LONG>(x*client.right/desc.Width),static_cast<LONG>(y*client.bottom/desc.Height),
+                 static_cast<LONG>((x+w)*client.right/desc.Width),static_cast<LONG>((y+h)*client.bottom/desc.Height)};
+    IDirect3DStateBlock9* saved{};
+    IDirect3DSurface9* oldTarget{};
+    IDirect3DSurface9* oldDepth{};
+    if(SUCCEEDED(device->CreateStateBlock(D3DSBT_ALL,&saved))) {
+        saved->Capture();
+        device->GetRenderTarget(0,&oldTarget);
+        device->GetDepthStencilSurface(&oldDepth);
+        if(SUCCEEDED(device->BeginScene())) {
+            device->SetRenderTarget(0,back);device->SetDepthStencilSurface(nullptr);
+            D3DVIEWPORT9 view{0,0,desc.Width,desc.Height,0,1};device->SetViewport(&view);
+            device->SetVertexShader(nullptr);device->SetPixelShader(nullptr);
+            device->SetRenderState(D3DRS_ZENABLE,FALSE);
+            device->SetRenderState(D3DRS_ALPHABLENDENABLE,FALSE);
+            device->SetRenderState(D3DRS_ALPHATESTENABLE,FALSE);
+            device->SetRenderState(D3DRS_CULLMODE,D3DCULL_NONE);
+            device->SetRenderState(D3DRS_SCISSORTESTENABLE,FALSE);
+            device->SetRenderState(D3DRS_COLORWRITEENABLE,15);
+            device->SetTexture(0,uiTexture);
+            device->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_SELECTARG1);
+            device->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_TEXTURE);
+            device->SetTextureStageState(1,D3DTSS_COLOROP,D3DTOP_DISABLE);
+            device->SetSamplerState(0,D3DSAMP_MINFILTER,D3DTEXF_LINEAR);
+            device->SetSamplerState(0,D3DSAMP_MAGFILTER,D3DTEXF_LINEAR);
+            struct Vertex{float x,y,z,rhw,u,v;};
+            const Vertex quad[]={{x-.5f,y-.5f,0,1,0,0},{x+w-.5f,y-.5f,0,1,1,0},
+                                 {x-.5f,y+h-.5f,0,1,0,1},{x+w-.5f,y+h-.5f,0,1,1,1}};
+            device->SetFVF(D3DFVF_XYZRHW|D3DFVF_TEX1);
+            device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP,2,quad,sizeof(Vertex));
+            device->EndScene();
+        }
+        device->SetRenderTarget(0,oldTarget);device->SetDepthStencilSurface(oldDepth);
+        saved->Apply();saved->Release();
+    }
+    if(oldDepth)oldDepth->Release();
+    if(oldTarget)oldTarget->Release();
+    back->Release();
+}
+
+void drawAll(IDirect3DDevice9* device) {
+    const UINT count=device->GetNumberOfSwapChains();
+    for(UINT i=0;i<count;++i) {
+        IDirect3DSwapChain9* swap{};
+        if(SUCCEEDED(device->GetSwapChain(i,&swap))) {drawSub(device,swap);swap->Release();}
+    }
+}
+HRESULT WINAPI present(IDirect3DDevice9* d,const RECT* a,const RECT* b,HWND w,const RGNDATA* r) {
+    drawAll(d);return originalPresent(d,a,b,w,r);
+}
+HRESULT WINAPI presentEx(IDirect3DDevice9Ex* d,const RECT* a,const RECT* b,HWND w,const RGNDATA* r,DWORD flags) {
+    drawAll(d);return originalPresentEx(d,a,b,w,r,flags);
+}
+HRESULT WINAPI swapPresent(IDirect3DSwapChain9* s,const RECT* a,const RECT* b,HWND w,const RGNDATA* r,DWORD flags) {
+    IDirect3DDevice9* device{};
+    if(SUCCEEDED(s->GetDevice(&device))) {drawSub(device,s);device->Release();}
+    return originalSwapPresent(s,a,b,w,r,flags);
+}
+
+void releaseTexture() {
+    std::lock_guard lock(uiMutex);
+    if(uiTexture){uiTexture->Release();uiTexture=nullptr;}
+    textureDevice=nullptr;textureDirty=true;panelBounds={};
+}
+HRESULT WINAPI reset(IDirect3DDevice9* device,D3DPRESENT_PARAMETERS* p) {
+    releaseTexture();return originalReset(device,p);
+}
+HRESULT WINAPI resetEx(IDirect3DDevice9Ex* device,D3DPRESENT_PARAMETERS* p,D3DDISPLAYMODEEX* mode) {
+    releaseTexture();return originalResetEx(device,p,mode);
+}
+bool installRenderer() {
+    IDirect3D9Ex* api{};
+    if(FAILED(Direct3DCreate9Ex(D3D_SDK_VERSION,&api))) return false;
+    HWND window=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,8,8,nullptr,nullptr,module,nullptr);
+    D3DPRESENT_PARAMETERS p{};
+    p.Windowed=TRUE;p.SwapEffect=D3DSWAPEFFECT_DISCARD;p.hDeviceWindow=window;
+    IDirect3DDevice9Ex* device{};
+    HRESULT status=api->CreateDeviceEx(0,D3DDEVTYPE_HAL,window,D3DCREATE_SOFTWARE_VERTEXPROCESSING|D3DCREATE_MULTITHREADED,&p,nullptr,&device);
+    bool ok=false;
+    if(SUCCEEDED(status)) {
+        IDirect3DSwapChain9* swap{};
+        if(SUCCEEDED(device->GetSwapChain(0,&swap))) {
+            auto** table=*reinterpret_cast<void***>(device);
+            auto** chain=*reinterpret_cast<void***>(swap);
+            const auto hook=[](void* target,void* replacement,void** original) {
+                return MH_CreateHook(target,replacement,original)==MH_OK && MH_QueueEnableHook(target)==MH_OK;
+            };
+            ok=hook(table[16],reinterpret_cast<void*>(reset),reinterpret_cast<void**>(&originalReset)) &&
+               hook(table[132],reinterpret_cast<void*>(resetEx),reinterpret_cast<void**>(&originalResetEx)) &&
+               hook(table[17],reinterpret_cast<void*>(present),reinterpret_cast<void**>(&originalPresent)) &&
+               hook(table[121],reinterpret_cast<void*>(presentEx),reinterpret_cast<void**>(&originalPresentEx)) &&
+               hook(chain[3],reinterpret_cast<void*>(swapPresent),reinterpret_cast<void**>(&originalSwapPresent));
+            swap->Release();
+        }
+        device->Release();
+    }
+    if(window)DestroyWindow(window);
+    api->Release();
+    return ok;
 }
 
 void prepareBoard(std::uint8_t* state, int selectedSide) {
@@ -304,6 +444,7 @@ void prepareBoard(std::uint8_t* state, int selectedSide) {
 }
 
 void setupLanes(void* self) {
+    std::lock_guard lock(uiMutex);
     setupOriginal(self);
     if (self != game + kLaneState) return;
     captured = false;
@@ -318,6 +459,7 @@ void setupLanes(void* self) {
 }
 
 bool enterResult(void* self) {
+    std::lock_guard lock(uiMutex);
     if (!enterOriginal(self)) return false;
     hidePanel();
     if (!captured) return true;
@@ -330,11 +472,13 @@ bool enterResult(void* self) {
 }
 
 void leaveResult(void* self) {
+    std::lock_guard lock(uiMutex);
     if (currentResult == self) hidePanel();
     leaveOriginal(self);
 }
 
 bool enterSelect(void* self) {
+    std::lock_guard lock(uiMutex);
     if (!selectEnterOriginal(self)) return false;
     hidePanel();
     draftBoard.clear();
@@ -344,6 +488,7 @@ bool enterSelect(void* self) {
 }
 
 void leaveSelect(void* self) {
+    std::lock_guard lock(uiMutex);
     if (currentSelect == self) hidePanel();
     selectLeaveOriginal(self);
 }
@@ -388,12 +533,6 @@ DWORD WINAPI initialize(void*) {
         log("Skipped: scene signature mismatch.");
         return 0;
     }
-    WNDCLASSW wclass{};
-    wclass.hInstance = module;
-    wclass.lpfnWndProc = paintPanel;
-    wclass.hCursor = LoadCursor(nullptr, IDC_HAND);
-    wclass.lpszClassName = kWindowClass;
-    if (!RegisterClassW(&wclass)) return 0;
     auto* target = game + kLaneSetup;
     auto* resultLeave = game + kResultLeave;
     void* original{}, *originalLeave{};
@@ -404,6 +543,7 @@ DWORD WINAPI initialize(void*) {
         log("Could not prepare the lane setup or result exit hook.");
         return 0;
     }
+    if (!installRenderer()) {log("Could not prepare native sub-screen rendering hooks."); return 0;}
     setupOriginal = reinterpret_cast<Method>(original);
     leaveOriginal = reinterpret_cast<Method>(originalLeave);
     DWORD protect{}, selectProtect{}, unused{};
@@ -424,7 +564,7 @@ DWORD WINAPI initialize(void*) {
         MH_DisableHook(resultLeave);
         log("Could not enable the lane setup and result exit hooks.");
     } else {
-        log("Installed 010-1027 local Random board hooks.");
+        log("Installed 010-1027 native sub-screen Random board hooks.");
     }
     VirtualProtect(selectSlots, sizeof(*selectSlots) * 2, selectProtect, &unused);
     VirtualProtect(slots, sizeof(*slots), protect, &unused);
@@ -442,3 +582,4 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     return TRUE;
 }
 #endif
+

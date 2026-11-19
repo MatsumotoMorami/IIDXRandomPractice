@@ -21,10 +21,11 @@ try {
 
     & $gxx -std=c++20 -DUNICODE -D_UNICODE -O2 -Wall -Wextra -shared -static -s `
         -Ivendor/minhook/include src/IIDXRandomPractice.cpp @objects `
-        -o dist/IIDXRandomPractice.dll -luser32 -lgdi32
+        -o dist/IIDXRandomPractice.dll -luser32 -lgdi32 -ld3d9
     if ($LASTEXITCODE -ne 0) { throw 'Plugin compilation failed.' }
     Copy-Item -LiteralPath README.md, IIDXRandomPractice.ini -Destination dist
     Copy-Item -LiteralPath vendor/minhook/LICENSE.txt -Destination dist/LICENSE-Minhook.txt
 } finally {
     Pop-Location
 }
+
