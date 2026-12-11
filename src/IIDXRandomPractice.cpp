@@ -15,18 +15,40 @@ namespace {
 using Board = std::array<int, 8>;
 using Method = void (*)(void*);
 using EnterMethod = bool (*)(void*);
-constexpr DWORD kBuildTimestamp = 0x6ad9970d;
-constexpr DWORD kLaneSetup = 0x7f3d50;
-constexpr DWORD kLaneState = 0xb0cd230;
-constexpr DWORD kGameOptions = 0x856990;
-constexpr DWORD kOptionContext = 0x7fe910;
-constexpr DWORD kUsesRandom = 0x869c70;
-constexpr DWORD kResultTable = 0xd4a648;
-constexpr DWORD kResultEnter = 0x8ff9b0;
-constexpr DWORD kResultLeave = 0x900eb0;
-constexpr DWORD kSelectTable = 0xd28d48;
-constexpr DWORD kSelectEnter = 0x8c2e20;
-constexpr DWORD kSelectLeave = 0x8c3210;
+struct BuildProfile {
+    const char* tag;
+    DWORD timestamp;
+    DWORD codeSize;
+    DWORD entryPoint;
+    DWORD imageSize;
+    DWORD laneSetup;
+    DWORD laneState;
+    DWORD gameOptions;
+    DWORD optionContext;
+    DWORD usesRandom;
+    DWORD resultTable;
+    DWORD resultEnter;
+    DWORD resultLeave;
+    DWORD selectTable;
+    DWORD selectEnter;
+    DWORD selectLeave;
+};
+
+constexpr BuildProfile kBuilds[] = {
+    {
+        "010-1027", 0x6ad9970d, 0xc3a800, 0xadfd5c, 0xc5a3000,
+        0x7f3d50, 0xb0cd230, 0x856990, 0x7fe910, 0x869c70,
+        0xd4a648, 0x8ff9b0, 0x900eb0,
+        0xd28d48, 0x8c2e20, 0x8c3210,
+    },
+    {
+        "010-1124", 0x6af6caf8, 0xc4cc00, 0xaf15bc, 0xc5bd000,
+        0x8013c0, 0xb0e62a0, 0x864000, 0x80bf80, 0x8772e0,
+        0xd5e0f8, 0x90db60, 0x90f060,
+        0xd3c808, 0x8d0f40, 0x8d1330,
+    },
+};
+const BuildProfile* activeBuild{};
 constexpr wchar_t kIni[] = L"\\IIDXRandomPractice.ini";
 constexpr wchar_t kLast[] = L"\\IIDXRandomPractice.last";
 
@@ -263,27 +285,39 @@ IDirect3DTexture9* uiTexture;
 IDirect3DDevice9* textureDevice;
 int textureWidth{}, textureHeight{};
 
-void drawSub(IDirect3DDevice9* device, IDirect3DSwapChain9* swap) {
-    D3DPRESENT_PARAMETERS params{};
-    if(FAILED(swap->GetPresentParameters(&params))) return;
+BOOL CALLBACK findSubWindow(HWND hwnd, LPARAM) {
+    DWORD pid{};
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
     wchar_t title[128]{};
-    GetWindowTextW(params.hDeviceWindow,title,128);
+    GetWindowTextW(hwnd, title, 128);
     const std::wstring name(title);
-    if(!name.starts_with(L"beatmania IIDX") || !name.ends_with(L" sub")) return;
-    std::lock_guard lock(uiMutex);
-    if(subWindow!=params.hDeviceWindow) {
-        subWindow=params.hDeviceWindow;
-        SetLastError(0);
-        const auto previous=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(subWindow,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(subInput)));
-        if(!previous) { log("Could not attach sub-screen input.");subWindow=nullptr;return; }
-        subOriginal=previous;
-        log("Attached native sub-screen renderer and input.");
+    if (name.starts_with(L"beatmania IIDX") && name.ends_with(L" sub")) {
+        subWindow = hwnd;
+        return FALSE;
     }
-    if(!currentSelect && !currentResult) return;
+    return TRUE;
+}
+
+void drawSub(IDirect3DDevice9* device, IDirect3DSwapChain9* swap) {
+    // The fullscreen sub screen is a fake swap chain whose GetPresentParameters
+    // fails, so identify the sub window via EnumWindows and the back buffer via
+    // GetBackBuffer instead.
     IDirect3DSurface9* back{};
     if(FAILED(swap->GetBackBuffer(0,D3DBACKBUFFER_TYPE_MONO,&back))) return;
     D3DSURFACE_DESC desc{};
-    back->GetDesc(&desc);
+    if(FAILED(back->GetDesc(&desc))) { back->Release(); return; }
+    std::lock_guard lock(uiMutex);
+    if(!subWindow) {
+        EnumWindows(findSubWindow, 0);
+        if(!subWindow) { back->Release(); return; }
+        SetLastError(0);
+        const auto previous=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(subWindow,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(subInput)));
+        if(!previous) { log("Could not attach sub-screen input.");subWindow=nullptr;back->Release();return; }
+        subOriginal=previous;
+        log("Attached native sub-screen renderer and input.");
+    }
+    if(!currentSelect && !currentResult) { back->Release(); return; }
     const int width=currentSelect?kEditorWidth:240, height=currentSelect?kEditorHeight:48;
     if(uiTexture && (textureDevice!=device || textureWidth!=width || textureHeight!=height)) {
         uiTexture->Release(); uiTexture=nullptr;
@@ -367,10 +401,14 @@ void drawSub(IDirect3DDevice9* device, IDirect3DSwapChain9* swap) {
 }
 
 void drawAll(IDirect3DDevice9* device) {
-    const UINT count=device->GetNumberOfSwapChains();
-    for(UINT i=0;i<count;++i) {
+    // IIDX keeps the sub screen on swap chain 1. Do not trust
+    // GetNumberOfSwapChains(): spice2x undercounts it in fullscreen, where the
+    // sub chain is a fake swap chain. Enumerate index 1 onward directly.
+    for(UINT i=1;i<8;++i) {
         IDirect3DSwapChain9* swap{};
-        if(SUCCEEDED(device->GetSwapChain(i,&swap))) {drawSub(device,swap);swap->Release();}
+        if(FAILED(device->GetSwapChain(i,&swap))) break;
+        drawSub(device,swap);
+        swap->Release();
     }
 }
 HRESULT WINAPI present(IDirect3DDevice9* d,const RECT* a,const RECT* b,HWND w,const RGNDATA* r) {
@@ -381,7 +419,7 @@ HRESULT WINAPI presentEx(IDirect3DDevice9Ex* d,const RECT* a,const RECT* b,HWND 
 }
 HRESULT WINAPI swapPresent(IDirect3DSwapChain9* s,const RECT* a,const RECT* b,HWND w,const RGNDATA* r,DWORD flags) {
     IDirect3DDevice9* device{};
-    if(SUCCEEDED(s->GetDevice(&device))) {drawSub(device,s);device->Release();}
+    if(SUCCEEDED(s->GetDevice(&device))) {drawAll(device);device->Release();}
     return originalSwapPresent(s,a,b,w,r,flags);
 }
 
@@ -446,11 +484,11 @@ void prepareBoard(std::uint8_t* state, int selectedSide) {
 void setupLanes(void* self) {
     std::lock_guard lock(uiMutex);
     setupOriginal(self);
-    if (self != game + kLaneState) return;
+    if (!activeBuild || self != game + activeBuild->laneState) return;
     captured = false;
-    auto* options = reinterpret_cast<void* (*)()>(game + kGameOptions)();
-    const int context = reinterpret_cast<int (*)()>(game + kOptionContext)();
-    const auto random = reinterpret_cast<bool (*)(void*, int, int)>(game + kUsesRandom);
+    auto* options = reinterpret_cast<void* (*)()>(game + activeBuild->gameOptions)();
+    const int context = reinterpret_cast<int (*)()>(game + activeBuild->optionContext)();
+    const auto random = reinterpret_cast<bool (*)(void*, int, int)>(game + activeBuild->usesRandom);
     if (!options) return;
     const bool left = random(options, 0, context);
     const bool right = random(options, 1, context);
@@ -497,16 +535,25 @@ bool supported() {
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(game);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 64 || dos->e_lfanew > 4096) return false;
     const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(game + dos->e_lfanew);
+    if (pe->Signature != IMAGE_NT_SIGNATURE ||
+        pe->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        pe->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return false;
+    }
     const std::uint8_t signature[] = {0x4c, 0x8b, 0xdc, 0x55, 0x53, 0x56, 0x57, 0x48, 0x8b, 0xec};
     const std::uint8_t resultLeaveSignature[] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57};
-    return pe->Signature == IMAGE_NT_SIGNATURE && pe->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
-           pe->FileHeader.TimeDateStamp == kBuildTimestamp &&
-           pe->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
-           pe->OptionalHeader.SizeOfCode == 0xc3a800 &&
-           pe->OptionalHeader.AddressOfEntryPoint == 0xadfd5c &&
-           pe->OptionalHeader.SizeOfImage == 0xc5a3000 &&
-           std::memcmp(game + kLaneSetup, signature, sizeof(signature)) == 0 &&
-           std::memcmp(game + kResultLeave, resultLeaveSignature, sizeof(resultLeaveSignature)) == 0;
+    for (const auto& candidate : kBuilds) {
+        if (pe->FileHeader.TimeDateStamp == candidate.timestamp &&
+            pe->OptionalHeader.SizeOfCode == candidate.codeSize &&
+            pe->OptionalHeader.AddressOfEntryPoint == candidate.entryPoint &&
+            pe->OptionalHeader.SizeOfImage == candidate.imageSize &&
+            std::memcmp(game + candidate.laneSetup, signature, sizeof(signature)) == 0 &&
+            std::memcmp(game + candidate.resultLeave, resultLeaveSignature, sizeof(resultLeaveSignature)) == 0) {
+            activeBuild = &candidate;
+            return true;
+        }
+    }
+    return false;
 }
 
 DWORD WINAPI initialize(void*) {
@@ -522,19 +569,19 @@ DWORD WINAPI initialize(void*) {
         return 0;
     }
 
-    auto* slots = reinterpret_cast<std::uintptr_t*>(game + kResultTable) + 16;
-    auto* selectSlots = reinterpret_cast<std::uintptr_t*>(game + kSelectTable) + 16;
-    enterOriginal = reinterpret_cast<EnterMethod>(game + kResultEnter);
-    selectEnterOriginal = reinterpret_cast<EnterMethod>(game + kSelectEnter);
-    selectLeaveOriginal = reinterpret_cast<Method>(game + kSelectLeave);
+    auto* slots = reinterpret_cast<std::uintptr_t*>(game + activeBuild->resultTable) + 16;
+    auto* selectSlots = reinterpret_cast<std::uintptr_t*>(game + activeBuild->selectTable) + 16;
+    enterOriginal = reinterpret_cast<EnterMethod>(game + activeBuild->resultEnter);
+    selectEnterOriginal = reinterpret_cast<EnterMethod>(game + activeBuild->selectEnter);
+    selectLeaveOriginal = reinterpret_cast<Method>(game + activeBuild->selectLeave);
     if (slots[0] != reinterpret_cast<std::uintptr_t>(enterOriginal) ||
         selectSlots[0] != reinterpret_cast<std::uintptr_t>(selectEnterOriginal) ||
         selectSlots[1] != reinterpret_cast<std::uintptr_t>(selectLeaveOriginal)) {
         log("Skipped: scene signature mismatch.");
         return 0;
     }
-    auto* target = game + kLaneSetup;
-    auto* resultLeave = game + kResultLeave;
+    auto* target = game + activeBuild->laneSetup;
+    auto* resultLeave = game + activeBuild->resultLeave;
     void* original{}, *originalLeave{};
     // IIDXRecordingEvents owns result virtual slot 17 and forwards to the native exit.
     if (MH_Initialize() != MH_OK ||
@@ -564,7 +611,8 @@ DWORD WINAPI initialize(void*) {
         MH_DisableHook(resultLeave);
         log("Could not enable the lane setup and result exit hooks.");
     } else {
-        log("Installed 010-1027 native sub-screen Random board hooks.");
+        const auto msg = std::string("Installed ") + activeBuild->tag + " native sub-screen Random board hooks.";
+        log(msg.c_str());
     }
     VirtualProtect(selectSlots, sizeof(*selectSlots) * 2, selectProtect, &unused);
     VirtualProtect(slots, sizeof(*slots), protect, &unused);

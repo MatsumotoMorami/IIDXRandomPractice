@@ -4,7 +4,7 @@
 
 ## 安装
 
-支持 **Windows x64、Spice2x、IIDX 34 ZINRAI 010-1027（2026102700）**。插件会检查游戏版本和所需代码，版本或入口不匹配时跳过加载。
+支持 **Windows x64、Spice2x、IIDX 34 ZINRAI 010-1027（2026102700）与 010-1124（2026112400）**。插件会检查游戏版本和所需代码，版本或入口不匹配时跳过加载。
 
 1. 从 [Releases](https://github.com/MatsumotoMorami/IIDXRandomPractice/releases) 下载 ZIP 并解压。
 2. 将 `IIDXRandomPractice.dll` 和可选的 `IIDXRandomPractice.ini` 放进游戏目录的 `plugins`。
