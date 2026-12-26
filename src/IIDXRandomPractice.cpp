@@ -4,6 +4,8 @@
 #include <MinHook.h>
 #include <d3d9.h>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <mutex>
 
 #include <array>
@@ -11,6 +13,8 @@
 #include <cstring>
 #include <cwchar>
 #include <string>
+
+#include "RanqClient.hpp"
 
 namespace {
 using Board = std::array<int, 8>;
@@ -36,6 +40,9 @@ struct BuildProfile {
     DWORD selectEnter;
     DWORD selectLeave;
     DWORD quickRetry;
+    DWORD categoryManager;
+    DWORD activeCategory;
+    DWORD gameState;
 };
 
 constexpr BuildProfile kBuilds[] = {
@@ -45,6 +52,7 @@ constexpr BuildProfile kBuilds[] = {
         0xd4a648, 0x8ff9b0, 0x900eb0,
         0xd28d48, 0x8c2e20, 0x8c3210,
         0x8e5d60,
+        0x854900, 0x83fe60, 0xb5b1dc0,
     },
     {
         "010-1124", 0x6af6caf8, 0xc4cc00, 0xaf15bc, 0xc5bd000,
@@ -52,6 +60,7 @@ constexpr BuildProfile kBuilds[] = {
         0xd5e0f8, 0x90db60, 0x90f060,
         0xd3c808, 0x8d0f40, 0x8d1330,
         0x8f3e80,
+        0x861f70, 0x84d4d0, 0xb5cae30,
     },
 };
 const BuildProfile* activeBuild{};
@@ -79,10 +88,59 @@ bool stageLocked;
 bool quickRetryPending;
 
 std::wstring draftBoard;
+
+// Classic compact dimensions (when [Ranq] Enabled=0)
 constexpr int kKeyWidth = 42;
 constexpr int kEditorWidth = kKeyWidth * 10;
 constexpr int kEditorHeader = 44;
 constexpr int kEditorHeight = 92;
+
+// RANQ-integrated sub-screen dimensions (reference 1280x720 sub-screen space)
+constexpr int kRanqKeyWidth = 46;
+constexpr int kRanqSelectWidth = kRanqKeyWidth * 10;  // 460
+constexpr int kRanqSelectHeight = 222;
+constexpr int kRanqKeypadTop = 160;
+constexpr int kRanqKeypadBottom = 218;
+constexpr int kRanqRecTop = 58;
+constexpr int kRanqRecBottom = 108;
+constexpr int kRanqResultWidth = 376;
+constexpr int kRanqResultHeight = 68;
+
+bool ranqEnabled = true;
+bool ranqCanReadSelect = false;
+ranq::Client ranqClient;
+
+struct ActiveChartInfo {
+    bool hasSong = false;
+    bool isDp = false;
+    int side = 0;        // 0 = 1P, 1 = 2P
+    int musicId = -1;
+    int difficulty = 3;  // 0..4 (SPB..SPL)
+    int level = 0;
+    wchar_t titleUtf16[65]{};
+    char titleSjis[65]{};
+    std::wstring displayTitle;
+};
+
+struct SelectPollKey {
+    const void* musicPtr = nullptr;
+    int musicId = -1;
+    int difficulty = -1;
+    int level = -1;
+    int side = -1;
+    bool isDp = false;
+    bool hasSong = false;
+    std::uint64_t ranqEpoch = 0;
+
+    bool operator==(const SelectPollKey&) const = default;
+};
+
+int sideOverride = -1;  // -1 = auto from gameState, 0 = force 1P, 1 = force 2P
+SelectPollKey lastSelectKey{};
+ActiveChartInfo selectChart{};
+ActiveChartInfo stageChart{};
+ranq::ChartView selectRanqView{};
+std::uint64_t lastResultEpoch = 0;
 
 void log(const char* message) {
     OutputDebugStringA(message);
@@ -172,6 +230,99 @@ bool configuredBoard(Board& board) {
     return false;
 }
 
+void fillMusicStrings(const std::uint8_t* music, ActiveChartInfo& info) {
+    std::memset(info.titleUtf16, 0, sizeof(info.titleUtf16));
+    std::memset(info.titleSjis, 0, sizeof(info.titleSjis));
+    info.displayTitle.clear();
+    if (!music) return;
+    std::memcpy(info.titleUtf16, music, 64 * sizeof(wchar_t));
+    info.titleUtf16[64] = L'\0';
+    std::memcpy(info.titleSjis, music + 0x100, 64);
+    info.titleSjis[64] = '\0';
+
+    const std::size_t ulen = wcsnlen(info.titleUtf16, 64);
+    if (ulen > 0) {
+        info.displayTitle = ranq::detail::unescapeHtmlEntities(std::wstring_view(info.titleUtf16, ulen));
+    } else {
+        info.displayTitle = ranq::detail::sjisToWide(info.titleSjis, 64);
+    }
+}
+
+void pollSelectStateLocked() {
+    if (!ranqEnabled || !currentSelect || !activeBuild || !ranqCanReadSelect) return;
+
+    const auto* gs = game + activeBuild->gameState;
+    const bool isDp = (*reinterpret_cast<const std::int32_t*>(gs + 0x04) != 0);
+    const bool p1Joined = (*reinterpret_cast<const std::int32_t*>(gs + 0x10) != 0);
+    const bool p2Joined = (*reinterpret_cast<const std::int32_t*>(gs + 0x14) != 0);
+    int side = (!p1Joined && p2Joined) ? 1 : 0;
+    if (sideOverride == 0 || sideOverride == 1) side = sideOverride;
+
+    const std::uint8_t* music = nullptr;
+    int musicId = -1;
+    int diff = 3;
+    int level = 0;
+    bool hasSong = false;
+
+    auto* mgr = reinterpret_cast<void* (*)()>(game + activeBuild->categoryManager)();
+    if (mgr) {
+        const auto* cat = static_cast<const std::uint8_t*>(
+            reinterpret_cast<void* (*)(void*)>(game + activeBuild->activeCategory)(mgr));
+        if (cat) {
+            const std::uint8_t open = *(cat + 0x04);
+            const std::int32_t barCount = *reinterpret_cast<const std::int32_t*>(cat + 0x08);
+            const std::int32_t activeBar = *reinterpret_cast<const std::int32_t*>(cat + 0x14);
+            const auto* listBegin = *reinterpret_cast<const std::uint8_t* const*>(cat + 0x20);
+            if (open != 0 && listBegin && activeBar >= 0 && activeBar < barCount && barCount <= 32768) {
+                const auto* item = listBegin + static_cast<std::size_t>(activeBar) * 16;
+                const std::int32_t itemType = *reinterpret_cast<const std::int32_t*>(item);
+                const auto* bar = *reinterpret_cast<const std::uint8_t* const*>(item + 8);
+                // Only song rows (1) contain a music pointer. RANDOM (2) holds
+                // category metadata and must clear the previous recommendation.
+                if (itemType == 1 && bar) {
+                    const auto* m = *reinterpret_cast<const std::uint8_t* const*>(bar);
+                    const int rawDiff = *reinterpret_cast<const std::int32_t*>(bar + 0x08 + side * 4);
+                    if (m && rawDiff >= 0 && rawDiff < 5) {
+                        const int mid = *reinterpret_cast<const std::int32_t*>(m + 0x67c);
+                        if (mid >= 0 && mid < 100000) {
+                            music = m;
+                            musicId = mid;
+                            diff = rawDiff;
+                            level = *(m + 0x3ec + (isDp ? 5 : 0) + diff);
+                            hasSong = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const SelectPollKey key{music, musicId, diff, level, side, isDp, hasSong, ranqClient.epoch()};
+    if (key == lastSelectKey) return;
+    lastSelectKey = key;
+
+    selectChart.hasSong = hasSong;
+    selectChart.isDp = isDp;
+    selectChart.side = side;
+    selectChart.musicId = musicId;
+    selectChart.difficulty = diff;
+    selectChart.level = level;
+    fillMusicStrings(hasSong ? music : nullptr, selectChart);
+
+    selectRanqView = ranqClient.queryChart(musicId, selectChart.titleUtf16, selectChart.titleSjis,
+                                           diff, level, side, isDp, hasSong);
+    textureDirty = true;
+}
+
+void pollResultStateLocked() {
+    if (!ranqEnabled || !currentResult) return;
+    const auto ep = ranqClient.epoch();
+    if (ep != lastResultEpoch) {
+        lastResultEpoch = ep;
+        textureDirty = true;
+    }
+}
+
 void editBoard(int key) {
     if (key >= 0 && key < 7) {
         const wchar_t digit = static_cast<wchar_t>(L'1' + key);
@@ -206,10 +357,48 @@ void editBoard(int key) {
 //    main back-buffer coordinates that span the whole sub screen.
 
 void clickPanel(POINT point) {
-    if (currentSelect && point.y >= kEditorHeader && point.y < kEditorHeight &&
-        point.x >= 0 && point.x < kEditorWidth) {
-        editBoard(point.x / kKeyWidth);
-        textureDirty = true;
+    if (currentSelect) {
+        if (!ranqEnabled) {
+            if (point.y >= kEditorHeader && point.y < kEditorHeight &&
+                point.x >= 0 && point.x < kEditorWidth) {
+                editBoard(point.x / kKeyWidth);
+                textureDirty = true;
+            }
+            return;
+        }
+        // Side badge toggle (1P <-> 2P)
+        if (point.y >= 6 && point.y <= 30 && point.x >= 346 && point.x <= 452) {
+            sideOverride = (selectChart.side == 0) ? 1 : 0;
+            lastSelectKey = {};
+            pollSelectStateLocked();
+            textureDirty = true;
+            return;
+        }
+        // Clickable RANQ recommended board cards
+        if (point.y >= kRanqRecTop && point.y < kRanqRecBottom &&
+            selectRanqView.status == ranq::Status::Ready && !selectRanqView.negligible) {
+            for (int i = 0; i < selectRanqView.recCount; ++i) {
+                const int x0 = 8 + i * 112;
+                const int x1 = x0 + 106;
+                if (point.x >= x0 && point.x < x1) {
+                    if (parseBoard(selectRanqView.recs[i].laneText, queuedBoard)) {
+                        queued = true;
+                        stageLocked = false;
+                        quickRetryPending = false;
+                        draftBoard.clear();
+                        textureDirty = true;
+                        log("Armed recommended board from IIDX RANQ.");
+                    }
+                    return;
+                }
+            }
+        }
+        // 10-key keypad
+        if (point.y >= kRanqKeypadTop && point.y < kRanqSelectHeight &&
+            point.x >= 0 && point.x < kRanqSelectWidth) {
+            editBoard(point.x / kRanqKeyWidth);
+            textureDirty = true;
+        }
     } else if (currentResult && resultCaptured) {
         if (saveBoard(resultBoard)) {
             queuedBoard = resultBoard;
@@ -223,7 +412,59 @@ void clickPanel(POINT point) {
     }
 }
 
-void drawEditor(HDC dc) {
+struct PanelFonts {
+    HFONT title{};
+    HFONT body{};
+    HFONT small{};
+    HFONT code{};
+
+    PanelFonts() {
+        title = CreateFontW(-16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                            DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+        body = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+        small = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                            DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+        code = CreateFontW(-16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           FIXED_PITCH | FF_MODERN, L"Consolas");
+    }
+};
+
+const PanelFonts& fonts() {
+    static const PanelFonts f{};
+    return f;
+}
+
+const wchar_t* bandLabel(ranq::Band b) {
+    switch (b) {
+        case ranq::Band::Best: return L"\u6700\u826f";
+        case ranq::Band::Good: return L"\u826f";
+        default: return L"\u666e\u901a";
+    }
+}
+
+COLORREF bandColor(ranq::Band b) {
+    switch (b) {
+        case ranq::Band::Best: return RGB(82, 232, 164);
+        case ranq::Band::Good: return RGB(116, 202, 255);
+        default: return RGB(154, 166, 190);
+    }
+}
+
+void fillBoxWithBorder(HDC dc, const RECT& r, COLORREF fill, COLORREF border) {
+    const HBRUSH fillBr = CreateSolidBrush(fill);
+    const HBRUSH borderBr = CreateSolidBrush(border);
+    FillRect(dc, &r, fillBr);
+    FrameRect(dc, &r, borderBr);
+    DeleteObject(fillBr);
+    DeleteObject(borderBr);
+}
+
+void drawClassicEditor(HDC dc) {
     RECT header{0, 0, kEditorWidth, kEditorHeader};
     wchar_t armed[8]{};
     if (queued) formatBoard(queuedBoard, armed);
@@ -244,8 +485,233 @@ void drawEditor(HDC dc) {
     DeleteObject(disabled);
 }
 
-int panelWidth() { return currentSelect ? kEditorWidth : 240; }
-int panelHeight() { return currentSelect ? kEditorHeight : 48; }
+void drawRanqEditor(HDC dc) {
+    const auto& f = fonts();
+    static constexpr const wchar_t* kDiffShort[5] = {L"SPB", L"SPN", L"SPH", L"SPA", L"SPL"};
+    static constexpr COLORREF kDiffBg[5] = {
+        RGB(28, 74, 56), RGB(26, 66, 98), RGB(92, 72, 24), RGB(98, 34, 46), RGB(76, 36, 102)
+    };
+    static constexpr COLORREF kDiffBorder[5] = {
+        RGB(64, 180, 128), RGB(72, 168, 236), RGB(224, 180, 68), RGB(236, 96, 112), RGB(188, 108, 244)
+    };
+
+    // Row 1: Song Title + [Diff Lv · 1P/2P] badge
+    RECT titleRect{10, 6, 340, 30};
+    SelectObject(dc, f.title ? f.title : GetStockObject(DEFAULT_GUI_FONT));
+    SetTextColor(dc, RGB(242, 246, 255));
+    const std::wstring titleText = (selectChart.hasSong && !selectChart.displayTitle.empty())
+        ? selectChart.displayTitle
+        : std::wstring(L"IIDX RANQ \u9009\u66f2\u63a8\u8350");
+    DrawTextW(dc, titleText.c_str(), -1, &titleRect,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    RECT badgeRect{346, 6, 452, 30};
+    const int d = (selectChart.difficulty >= 0 && selectChart.difficulty < 5) ? selectChart.difficulty : 3;
+    fillBoxWithBorder(dc, badgeRect,
+                      selectChart.hasSong ? kDiffBg[d] : RGB(38, 48, 68),
+                      selectChart.hasSong ? kDiffBorder[d] : RGB(76, 92, 124));
+    wchar_t badgeText[32]{};
+    if (selectChart.hasSong && selectChart.isDp) {
+        std::swprintf(badgeText, 32, L"DP\u2606%d", selectChart.level);
+    } else if (selectChart.hasSong && selectChart.level > 0) {
+        std::swprintf(badgeText, 32, L"%ls\u2606%d \u00b7 %dP",
+                      kDiffShort[d], selectChart.level, selectChart.side + 1);
+    } else {
+        std::swprintf(badgeText, 32, L"\u5207\u6362 %dP", selectChart.side + 1);
+    }
+    SelectObject(dc, f.small ? f.small : GetStockObject(DEFAULT_GUI_FONT));
+    SetTextColor(dc, RGB(244, 248, 255));
+    DrawTextW(dc, badgeText, -1, &badgeRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // Row 2: RANQ Option Summary / Status
+    RECT statusRect{10, 32, 452, 54};
+    std::wstring statusLine;
+    COLORREF statusColor = RGB(164, 178, 204);
+    switch (selectRanqView.status) {
+        case ranq::Status::Ready:
+            if (selectRanqView.negligible) {
+                statusLine = L"RANQ\uff1a\u8be5\u8c31\u9762\u5404\u677f\u5b50\u4f53\u611f\u5dee\u5f02\u6781\u5c0f\uff08\u6b63\u89c4 / \u955c\u50cf / \u4e71\u5747\u53ef\uff09";
+                statusColor = RGB(178, 192, 216);
+            } else {
+                const double bestPct = 100.0 * selectRanqView.randomBestCount / 5040.0;
+                const double goodPct = 100.0 * selectRanqView.randomGoodPlusCount / 5040.0;
+                wchar_t buf[160]{};
+                std::swprintf(buf, 160,
+                              L"\u6b63\u89c4:%ls   \u955c\u50cf:%ls   R\u4e71:\u826f+%d/12   RANDOM:\u6700\u826f%.1f%% (\u826f+%.1f%%)",
+                              bandLabel(selectRanqView.regularBand),
+                              bandLabel(selectRanqView.mirrorBand),
+                              selectRanqView.rRandomGoodPlusCount,
+                              bestPct, goodPct);
+                statusLine = buf;
+                statusColor = RGB(214, 226, 248);
+            }
+            break;
+        case ranq::Status::ChartLoading:
+            statusLine = L"IIDX RANQ \u4e91\u7aef\u8bfb\u53d6 5040 \u677f\u5b50\u6392\u884c\u4e2d...";
+            statusColor = RGB(120, 204, 255);
+            break;
+        case ranq::Status::CatalogLoading:
+            statusLine = L"IIDX RANQ \u6b63\u5728\u540c\u6b65\u66f2\u5e93\u7d22\u5f15...";
+            statusColor = RGB(120, 204, 255);
+            break;
+        case ranq::Status::NotInRanq:
+            statusLine = L"RANQ \u6682\u672a\u6536\u5f55\u8be5\u8c31\u9762\uff08\u5f53\u524d\u6536\u5f55 SP\u260612 \u5168 656 \u66f2\uff09";
+            break;
+        case ranq::Status::DoublePlay:
+            statusLine = L"IIDX RANQ \u4ec5\u652f\u6301 SP \u5355\u6253 7 \u952e\u8c31\u9762";
+            break;
+        case ranq::Status::FetchError:
+            statusLine = L"IIDX RANQ \u7f51\u7edc\u8bf7\u6c42\u8d85\u65f6\uff08\u5207\u6b4c\u540e\u81ea\u52a8\u91cd\u8bd5\uff09";
+            statusColor = RGB(240, 148, 148);
+            break;
+        default:
+            statusLine = L"\u5c55\u5f00\u9009\u66f2\u6587\u4ef6\u5939\u5e76\u505c\u7559\u5728\u66f2\u76ee\u4e0a\uff0c\u5373\u53ef\u81ea\u52a8\u663e\u793a\u63a8\u8350\u677f\u5b50";
+            break;
+    }
+    SetTextColor(dc, statusColor);
+    DrawTextW(dc, statusLine.c_str(), -1, &statusRect,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    // Row 3: 4 Clickable Recommended Board Cards
+    wchar_t armedText[8]{};
+    if (queued) formatBoard(queuedBoard, armedText);
+
+    if (selectRanqView.status == ranq::Status::Ready && !selectRanqView.negligible && selectRanqView.recCount > 0) {
+        for (int i = 0; i < selectRanqView.recCount; ++i) {
+            const auto& rec = selectRanqView.recs[i];
+            const int x0 = 8 + i * 112;
+            const RECT card{x0, kRanqRecTop, x0 + 106, kRanqRecBottom};
+            const bool isArmed = queued && std::wcscmp(armedText, rec.laneText) == 0;
+            const COLORREF bg = isArmed ? RGB(26, 68, 54) : RGB(33, 42, 62);
+            const COLORREF br = isArmed ? RGB(86, 238, 168)
+                                        : (rec.band == ranq::Band::Best ? RGB(64, 136, 112) : RGB(58, 86, 124));
+            fillBoxWithBorder(dc, card, bg, br);
+
+            wchar_t meta[32]{};
+            std::swprintf(meta, 32, L"#%d \u76bf%ls", rec.rank, rec.scratchKeys);
+            RECT topHalf{x0 + 4, kRanqRecTop + 3, x0 + 102, kRanqRecTop + 21};
+            SelectObject(dc, f.small ? f.small : GetStockObject(DEFAULT_GUI_FONT));
+            SetTextColor(dc, bandColor(rec.band));
+            DrawTextW(dc, meta, -1, &topHalf, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            RECT botHalf{x0 + 4, kRanqRecTop + 21, x0 + 102, kRanqRecBottom - 3};
+            SelectObject(dc, f.code ? f.code : GetStockObject(DEFAULT_GUI_FONT));
+            SetTextColor(dc, isArmed ? RGB(132, 255, 196) : RGB(244, 248, 255));
+            DrawTextW(dc, rec.laneText, -1, &botHalf, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+    } else {
+        RECT emptyBox{8, kRanqRecTop, 452, kRanqRecBottom};
+        fillBoxWithBorder(dc, emptyBox, RGB(27, 34, 50), RGB(46, 58, 82));
+        SelectObject(dc, f.small ? f.small : GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(dc, RGB(132, 146, 174));
+        DrawTextW(dc, L"\u70b9\u51fb\u63a8\u8350\u677f\u53f7\u53ef\u4e00\u952e\u9501\u5b9a\u4e0b\u5c40\uff1b\u4e5f\u53ef\u5728\u4e0b\u65b9\u624b\u52a8\u8f93\u5165 1-7 \u6392\u5217",
+                  -1, &emptyBox, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // Divider
+    RECT divLine{8, 114, 452, 115};
+    const HBRUSH divBr = CreateSolidBrush(RGB(48, 60, 86));
+    FillRect(dc, &divLine, divBr);
+    DeleteObject(divBr);
+
+    // Row 4: Armed Board + Keypad Draft + Live 5040 Rank Evaluation
+    SelectObject(dc, f.body ? f.body : GetStockObject(DEFAULT_GUI_FONT));
+    RECT armedRect{10, 118, 272, 156};
+    std::wstring armedLine = std::wstring(L"\u4e0b\u5c40\uff1a") + (queued ? armedText : L"\u672a\u6307\u5b9a");
+    COLORREF armedCol = queued ? RGB(132, 246, 192) : RGB(220, 228, 246);
+    if (queued && selectChart.hasSong && !selectChart.isDp) {
+        const auto ev = ranqClient.evaluateBoard(selectChart.musicId, selectChart.titleUtf16,
+                                                 selectChart.titleSjis, selectChart.difficulty,
+                                                 selectChart.side, armedText);
+        if (ev.valid) {
+            wchar_t rankTag[48]{};
+            std::swprintf(rankTag, 48, L"  (#%d/5040 %ls)", ev.rank, bandLabel(ev.band));
+            armedLine += rankTag;
+            armedCol = bandColor(ev.band);
+        }
+    }
+    SetTextColor(dc, armedCol);
+    DrawTextW(dc, armedLine.c_str(), -1, &armedRect,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    RECT draftRect{276, 118, 452, 156};
+    std::wstring draftLine = L"\u8f93\u5165\uff1a" + draftBoard + std::wstring(7 - draftBoard.size(), L'_');
+    if (draftBoard.size() == 7 && selectChart.hasSong && !selectChart.isDp) {
+        const auto ev = ranqClient.evaluateBoard(selectChart.musicId, selectChart.titleUtf16,
+                                                 selectChart.titleSjis, selectChart.difficulty,
+                                                 selectChart.side, draftBoard.c_str());
+        if (ev.valid) {
+            wchar_t rankTag[32]{};
+            std::swprintf(rankTag, 32, L" #%d", ev.rank);
+            draftLine += rankTag;
+        }
+    }
+    SetTextColor(dc, RGB(232, 238, 252));
+    DrawTextW(dc, draftLine.c_str(), -1, &draftRect,
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    // Row 5: 10-Key Keypad
+    const wchar_t* labels[] = {L"1",L"2",L"3",L"4",L"5",L"6",L"7",L"\u9000\u683c",L"\u6e05\u9664",L"\u786e\u8ba4"};
+    const HBRUSH normal = CreateSolidBrush(RGB(46, 60, 88));
+    const HBRUSH disabled = CreateSolidBrush(RGB(31, 40, 58));
+    const HBRUSH confirmReady = CreateSolidBrush(RGB(34, 108, 86));
+    for (int key = 0; key < 10; ++key) {
+        RECT box{key * kRanqKeyWidth + 2, kRanqKeypadTop, (key + 1) * kRanqKeyWidth - 2, kRanqKeypadBottom};
+        const bool unavailable = (key < 7 && draftBoard.find(static_cast<wchar_t>(L'1' + key)) != std::wstring::npos) ||
+                                 (key == 9 && draftBoard.size() != 7);
+        const HBRUSH br = unavailable ? disabled : (key == 9 ? confirmReady : normal);
+        FillRect(dc, &box, br);
+        SetTextColor(dc, unavailable ? RGB(112, 124, 148) : RGB(242, 246, 255));
+        DrawTextW(dc, labels[key], -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    DeleteObject(normal);
+    DeleteObject(disabled);
+    DeleteObject(confirmReady);
+}
+
+void drawRanqResult(HDC dc, int width, int height) {
+    const auto& f = fonts();
+    wchar_t code[8]{};
+    formatBoard(resultBoard, code);
+
+    ranq::BoardEval ev{};
+    if (stageChart.hasSong && !stageChart.isDp) {
+        ev = ranqClient.evaluateBoard(stageChart.musicId, stageChart.titleUtf16,
+                                      stageChart.titleSjis, stageChart.difficulty,
+                                      stageChart.side, code);
+    }
+
+    if (ev.valid) {
+        RECT r1{10, 6, width - 10, 36};
+        SelectObject(dc, f.title ? f.title : GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(dc, RGB(242, 246, 255));
+        const auto label = std::wstring(resultCaptured ? L"\u4fdd\u5b58\u540c\u4e00\u677f\u5b50\uff0c\u4e0b\u5c40\u590d\u7528  " : L"\u5df2\u4fdd\u5b58\uff0c\u4e0b\u5c40\u590d\u7528  ") + code;
+        DrawTextW(dc, label.c_str(), -1, &r1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        RECT r2{10, 36, width - 10, height - 6};
+        SelectObject(dc, f.body ? f.body : GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(dc, bandColor(ev.band));
+        wchar_t rankLine[128]{};
+        std::swprintf(rankLine, 128, L"RANQ \u6392\u884c\uff1a#%d / 5040\uff08Top %.1f%% \u00b7 %ls \u00b7 %dP\uff09",
+                      ev.rank, ev.topPercent, bandLabel(ev.band), stageChart.side + 1);
+        DrawTextW(dc, rankLine, -1, &r2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        RECT full{0, 0, width, height};
+        SelectObject(dc, f.title ? f.title : GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(dc, RGB(242, 246, 255));
+        const auto label = std::wstring(resultCaptured ? L"\u4fdd\u5b58\u540c\u4e00\u677f\u5b50\uff0c\u4e0b\u5c40\u590d\u7528  " : L"\u5df2\u4fdd\u5b58\uff0c\u4e0b\u5c40\u590d\u7528  ") + code;
+        DrawTextW(dc, label.c_str(), -1, &full, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+int panelWidth() {
+    if (currentSelect) return ranqEnabled ? kRanqSelectWidth : kEditorWidth;
+    return ranqEnabled ? kRanqResultWidth : 240;
+}
+int panelHeight() {
+    if (currentSelect) return ranqEnabled ? kRanqSelectHeight : kEditorHeight;
+    return ranqEnabled ? kRanqResultHeight : 48;
+}
 
 // Normalised point (0..1 across the sub screen) -> panel-local pixel point.
 bool panelPoint(float nx, float ny, POINT& local) {
@@ -510,19 +976,28 @@ void rememberFakeSubSurface(IDirect3DSurface9* surface, UINT width, UINT height)
 
 void paintPanel(HDC dc, int width, int height) {
     RECT r{0, 0, width, height};
-    const auto brush = CreateSolidBrush(RGB(29, 35, 50));
-    FillRect(dc, &r, brush);
-    DeleteObject(brush);
+    if (ranqEnabled) {
+        fillBoxWithBorder(dc, r, RGB(21, 27, 40), RGB(60, 76, 108));
+    } else {
+        const auto brush = CreateSolidBrush(RGB(29, 35, 50));
+        FillRect(dc, &r, brush);
+        DeleteObject(brush);
+    }
     SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(238, 243, 255));
     if (currentSelect) {
-        drawEditor(dc);
+        if (ranqEnabled) drawRanqEditor(dc);
+        else drawClassicEditor(dc);
     } else {
-        wchar_t code[8]{};
-        formatBoard(resultBoard, code);
-        const auto label = std::wstring(resultCaptured ? L"保存同一板子，下局复用  " : L"已保存，下局复用  ") + code;
-        DrawTextW(dc, label.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (ranqEnabled) {
+            drawRanqResult(dc, width, height);
+        } else {
+            wchar_t code[8]{};
+            formatBoard(resultBoard, code);
+            const auto label = std::wstring(resultCaptured ? L"保存同一板子，下局复用  " : L"已保存，下局复用  ") + code;
+            DrawTextW(dc, label.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
     }
 }
 
@@ -542,6 +1017,9 @@ void releasePanelSurface() {
 }
 
 bool updatePanelSurface(IDirect3DDevice9* device) {
+    if (currentSelect) pollSelectStateLocked();
+    else if (currentResult) pollResultStateLocked();
+
     const int width = panelWidth(), height = panelHeight();
     if (panelSurface && (panelDevice != device || panelSurfaceWidth != width || panelSurfaceHeight != height)) {
         releasePanelSurface();
@@ -805,6 +1283,31 @@ bool installRenderer() {
     return ok;
 }
 
+void captureStageChartLocked(int selectedSide) {
+    stageChart = {};
+    stageChart.side = selectedSide;
+    if (!activeBuild) return;
+    const auto* gs = game + activeBuild->gameState;
+    stageChart.isDp = (*reinterpret_cast<const std::int32_t*>(gs + 0x04) != 0);
+    const auto* m = *reinterpret_cast<const std::uint8_t* const*>(gs + 0x30);
+    const int d = *reinterpret_cast<const std::int32_t*>(gs + 0x08 + selectedSide * 4);
+    if (m && d >= 0 && d < 5) {
+        const int mid = *reinterpret_cast<const std::int32_t*>(m + 0x67c);
+        if (mid >= 0 && mid < 100000) {
+            stageChart.hasSong = true;
+            stageChart.musicId = mid;
+            stageChart.difficulty = d;
+            stageChart.level = *(m + 0x3ec + (stageChart.isDp ? 5 : 0) + d);
+            fillMusicStrings(m, stageChart);
+            return;
+        }
+    }
+    if (selectChart.hasSong) {
+        stageChart = selectChart;
+        stageChart.side = selectedSide;
+    }
+}
+
 void prepareBoard(std::uint8_t* state, int selectedSide) {
     auto* activeMap = state + 0x10 + selectedSide * sizeof(Board);
     std::memcpy(currentBoard.data(), activeMap, sizeof(Board));
@@ -829,6 +1332,7 @@ void prepareBoard(std::uint8_t* state, int selectedSide) {
     } else {
         stageLocked = false;
     }
+    captureStageChartLocked(selectedSide);
     captured = true;
 }
 
@@ -874,7 +1378,8 @@ bool enterResult(void* self) {
     resultBoard = currentBoard;
     captured = false;
     resultCaptured = true;
-    showPanel(240, 48);
+    lastResultEpoch = ranqClient.epoch();
+    showPanel(panelWidth(), panelHeight());
     return true;
 }
 
@@ -891,8 +1396,11 @@ bool enterSelect(void* self) {
     stageLocked = false;
     quickRetryPending = false;
     draftBoard.clear();
+    sideOverride = -1;
+    lastSelectKey = {};
     currentSelect = self;
-    showPanel(kEditorWidth, kEditorHeight);
+    pollSelectStateLocked();
+    showPanel(panelWidth(), panelHeight());
     return true;
 }
 
@@ -940,6 +1448,8 @@ bool supported() {
     const std::uint8_t signature[] = {0x4c, 0x8b, 0xdc, 0x55, 0x53, 0x56, 0x57, 0x48, 0x8b, 0xec};
     const std::uint8_t resultLeaveSignature[] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57};
     const std::uint8_t quickRetrySignature[] = {0x48, 0x8b, 0xc4, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xec};
+    const std::uint8_t catMgrSignature[] = {0x48, 0x8b, 0x05};
+    const std::uint8_t activeCatSignature[] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20};
     for (const auto& candidate : kBuilds) {
         if (pe->FileHeader.TimeDateStamp == candidate.timestamp &&
             pe->OptionalHeader.SizeOfCode == candidate.codeSize &&
@@ -952,6 +1462,11 @@ bool supported() {
             prologueUsable(game + candidate.quickRetry, quickRetrySignature,
                            sizeof(quickRetrySignature), "quick retry", candidate.tag)) {
             activeBuild = &candidate;
+            ranqCanReadSelect =
+                prologueUsable(game + candidate.categoryManager, catMgrSignature,
+                               sizeof(catMgrSignature), "category manager", candidate.tag) &&
+                prologueUsable(game + candidate.activeCategory, activeCatSignature,
+                               sizeof(activeCatSignature), "active category", candidate.tag);
             return true;
         }
     }
@@ -965,6 +1480,11 @@ DWORD WINAPI initialize(void*) {
     const auto slash = directory.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return 0;
     directory.resize(slash);
+
+    const auto iniPath = directory + kIni;
+    ranqEnabled = GetPrivateProfileIntW(L"Ranq", L"Enabled", 1, iniPath.c_str()) != 0;
+    const int debounceMs = static_cast<int>(GetPrivateProfileIntW(L"Ranq", L"DebounceMs", 120, iniPath.c_str()));
+
     game = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(L"bm2dx.dll"));
     if (!game || !supported()) {
         log("Skipped: unsupported bm2dx build.");
@@ -1016,18 +1536,29 @@ DWORD WINAPI initialize(void*) {
         MH_DisableHook(target);
         MH_DisableHook(resultLeave);
         MH_DisableHook(quickRetry);
-        log("Could not enable the lane setup, result exit, and quick retry hooks.");
+        log("Could not enable the lane setup, result exit, and quickRetry hooks.");
     } else {
         hookedOk = true;
         const auto msg = std::string("Installed ") + activeBuild->tag + " native sub-screen Random board hooks.";
         log(msg.c_str());
+
+        if (ranqEnabled) {
+            ranqClient.start(
+                directory, true, debounceMs,
+                []() {
+                    std::lock_guard lock(uiMutex);
+                    textureDirty = true;
+                },
+                [](const char* m) { log(m); });
+        }
+
         // Diagnostic: show the keypad immediately (before song select) so the
         // sub-screen rendering path can be checked, e.g. via Spice API capture.
         if (GetEnvironmentVariableW(L"IIDX_RANDOM_PRACTICE_DEBUG_PANEL", nullptr, 0)) {
             std::lock_guard lock(uiMutex);
             static int debugScene;
             currentSelect = &debugScene;
-            showPanel(kEditorWidth, kEditorHeight);
+            showPanel(panelWidth(), panelHeight());
             log("Debug: keypad panel forced visible.");
         }
     }
@@ -1054,4 +1585,3 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     return TRUE;
 }
 #endif
-
